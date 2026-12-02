@@ -1,56 +1,70 @@
 import pandas as pd
 
 
-def standardize_psx_df(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
-    """Cleans and standardizes PSX Data Portal DataFrame into unified OHLCV schema."""
-    if df.empty:
-        return pd.DataFrame(columns=["ticker", "date", "open", "high", "low", "close", "volume"])
+def adjust_unadjusted_splits(
+    df: pd.DataFrame,
+    min_ratio: float = 0.80,
+    max_ratio: float = 1.25,
+) -> pd.DataFrame:
+    """
+    Smooths unadjusted corporate actions (stock splits, bonus issues, or partial
+    Yahoo Finance pre-adjustments) on PSX equities. Since PSX daily circuit breakers
+    cap real single-day moves at +/-10%, any single-day close[t]/close[t-1] ratio
+    outside [0.80, 1.25] is a mechanical corporate action and scales prior OHLCV
+    history continuously to match current share units.
+    """
+    if df.empty or len(df) < 2:
+        return df
 
-    clean = df.copy()
-    clean["ticker"] = ticker.upper()
-    clean["date"] = pd.to_datetime(clean["date"]).dt.date
+    df = df.sort_values("date").reset_index(drop=True).copy()
+
+    for idx in range(1, len(df)):
+        prev_close = df.loc[idx - 1, "close"]
+        curr_close = df.loc[idx, "close"]
+        if pd.isna(prev_close) or pd.isna(curr_close) or prev_close <= 0:
+            continue
+
+        ratio = curr_close / prev_close
+        if ratio < min_ratio or ratio > max_ratio:
+            pre_mask = df.index < idx
+            for col in ["open", "high", "low", "close"]:
+                df.loc[pre_mask, col] = df.loc[pre_mask, col] * ratio
+            df.loc[pre_mask, "volume"] = (df.loc[pre_mask, "volume"] / ratio).round()
+
+    return df
+
+
+def standardize_yf_df(raw_df: pd.DataFrame, ticker: str) -> pd.DataFrame:
+    """Standardizes raw yfinance OHLCV data into a clean 7-column schema."""
+    expected_cols = ["ticker", "date", "open", "high", "low", "close", "volume"]
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame(columns=expected_cols)
+
+    df = raw_df.copy()
+
+    # Flatten MultiIndex columns if present
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df = df.reset_index()
+    df.columns = [str(c).strip().lower() for c in df.columns]
+
+    if "date" not in df.columns and "index" in df.columns:
+        df = df.rename(columns={"index": "date"})
+
+    df["ticker"] = ticker
 
     for col in ["open", "high", "low", "close"]:
-        clean[col] = pd.to_numeric(clean[col], errors="coerce")
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    clean["volume"] = pd.to_numeric(clean["volume"], errors="coerce").fillna(0).astype("int64")
+    df["volume"] = pd.to_numeric(df.get("volume", 0), errors="coerce").fillna(0)
+    df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.tz_localize(None)
 
-    clean = clean.dropna(subset=["date", "close"])
-    clean = clean[clean["close"] > 0]
-    clean = clean.sort_values("date").drop_duplicates(subset=["ticker", "date"]).reset_index(drop=True)
+    df = df.dropna(subset=["date", "close"])
+    df = df[df["close"] > 0]
+    df = df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
 
-    return clean[["ticker", "date", "open", "high", "low", "close", "volume"]]
+    # Smooth out all unadjusted corporate splits, bonus issues, and feed jumps
+    df = adjust_unadjusted_splits(df)
 
-
-def standardize_yf_df(df: pd.DataFrame, ticker: str) -> pd.DataFrame:
-    """Flattens yfinance MultiIndex columns and standardizes into unified OHLCV schema."""
-    if df.empty:
-        return pd.DataFrame(columns=["ticker", "date", "open", "high", "low", "close", "volume"])
-
-    clean = df.copy()
-
-    if isinstance(clean.columns, pd.MultiIndex):
-        clean.columns = clean.columns.get_level_values(0)
-
-    clean = clean.reset_index()
-    clean.columns = [str(c).lower() for c in clean.columns]
-
-    if "datetime" in clean.columns and "date" not in clean.columns:
-        clean = clean.rename(columns={"datetime": "date"})
-
-    clean["ticker"] = ticker.upper()
-    clean["date"] = pd.to_datetime(clean["date"]).dt.date
-
-    for col in ["open", "high", "low", "close"]:
-        clean[col] = pd.to_numeric(clean[col], errors="coerce")
-
-    if "volume" in clean.columns:
-        clean["volume"] = pd.to_numeric(clean["volume"], errors="coerce").fillna(0).astype("int64")
-    else:
-        clean["volume"] = 0
-
-    clean = clean.dropna(subset=["date", "close"])
-    clean = clean[clean["close"] > 0]
-    clean = clean.sort_values("date").drop_duplicates(subset=["ticker", "date"]).reset_index(drop=True)
-
-    return clean[["ticker", "date", "open", "high", "low", "close", "volume"]]
+    return df[expected_cols]
