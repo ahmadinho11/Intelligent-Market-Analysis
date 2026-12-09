@@ -20,8 +20,10 @@ def db_session():
         yield session
     finally:
         session.close()
-        transaction.rollback()
+        if transaction.is_active:
+            transaction.rollback()
         connection.close()
+
 
 
 # --- 1. Data Cleaner Unit Tests ---
