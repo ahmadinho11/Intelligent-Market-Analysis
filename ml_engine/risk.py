@@ -1,8 +1,14 @@
+from datetime import datetime, timezone
+
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
 
-from backend.database import SessionLocal
+from backend.database import Base, SessionLocal, engine
+from backend.models import RiskMetric
 from ml_engine.features import load_price_history
 
 
@@ -147,22 +153,92 @@ def compute_asset_risk_metrics(
     return pd.DataFrame(records).sort_values("sharpe_ratio", ascending=False).reset_index(drop=True)
 
 
+def upsert_risk_metrics(db: Session, risk_df: pd.DataFrame) -> int:
+    """Idempotently upserts computed asset risk metrics into PostgreSQL risk_metrics."""
+    if risk_df.empty:
+        return 0
+
+    now_utc = datetime.now(timezone.utc)
+    rows = []
+    for record in risk_df.to_dict(orient="records"):
+        beta_val = record.get("market_beta")
+        rows.append(
+            {
+                "ticker": str(record["ticker"]),
+                "as_of_date": record["as_of_date"],
+                "observations": int(record["observations"]),
+                "annual_return": float(record["annual_return"]),
+                "annual_volatility": float(record["annual_volatility"]),
+                "sharpe_ratio": float(record["sharpe_ratio"]),
+                "sortino_ratio": float(record["sortino_ratio"]),
+                "hist_var_95": float(record["hist_var_95"]),
+                "hist_var_99": float(record["hist_var_99"]),
+                "param_var_95": float(record["param_var_95"]),
+                "param_var_99": float(record["param_var_99"]),
+                "cvar_95": float(record["cvar_95"]),
+                "cvar_99": float(record["cvar_99"]),
+                "max_drawdown": float(record["max_drawdown"]),
+                "max_dd_duration_days": int(record["max_dd_duration_days"]),
+                "market_beta": None if pd.isna(beta_val) else float(beta_val),
+                "computed_at": now_utc,
+            }
+        )
+
+    stmt = insert(RiskMetric).values(rows)
+    update_cols = {
+        col: getattr(stmt.excluded, col)
+        for col in [
+            "observations",
+            "annual_return",
+            "annual_volatility",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "hist_var_95",
+            "hist_var_99",
+            "param_var_95",
+            "param_var_99",
+            "cvar_95",
+            "cvar_99",
+            "max_drawdown",
+            "max_dd_duration_days",
+            "market_beta",
+            "computed_at",
+        ]
+    }
+    stmt = stmt.on_conflict_do_update(
+        constraint="uq_risk_metrics_ticker_date",
+        set_=update_cols,
+    )
+    db.execute(stmt)
+    db.commit()
+    return len(rows)
+
+
 def run_risk_analysis(
     tickers: list[str] | None = None,
     shariah_only: bool = False,
     risk_free_rate: float = 0.12,
+    persist: bool = True,
 ) -> pd.DataFrame:
-    """Loads PostgreSQL price history and computes full downside risk & beta metrics."""
+    """Loads PostgreSQL price history, computes risk metrics, and optionally persists them."""
+    Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
         raw_df = load_price_history(db, tickers=tickers, shariah_only=shariah_only)
-    return compute_asset_risk_metrics(raw_df, risk_free_rate=risk_free_rate)
+        risk_df = compute_asset_risk_metrics(raw_df, risk_free_rate=risk_free_rate)
+        if persist and not risk_df.empty:
+            upsert_risk_metrics(db, risk_df)
+    return risk_df
 
 
 if __name__ == "__main__":
-    risk_df = run_risk_analysis()
+    risk_df = run_risk_analysis(persist=True)
+    with SessionLocal() as db:
+        stored_count = db.scalar(select(func.count()).select_from(RiskMetric))
+
     display_cols = [
-        "ticker", "annual_return", "annual_volatility", "sharpe_ratio",
-        "sortino_ratio", "hist_var_95", "cvar_95", "max_drawdown", "market_beta",
+        "ticker", "as_of_date", "sharpe_ratio", "sortino_ratio",
+        "hist_var_95", "cvar_95", "max_drawdown", "market_beta",
     ]
-    print("PSX & FX Downside Risk, Tail-Risk & Market Beta Summary (2021-2026):")
+    print(f"Persisted risk_metrics rows in PostgreSQL market_db: {stored_count}")
+    print("\nStored Risk Metrics Snapshot:")
     print(risk_df[display_cols].to_string(index=False, float_format=lambda x: f"{x:.3f}"))

@@ -7,6 +7,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Index,
+    Integer,
     String,
     UniqueConstraint,
 )
@@ -32,6 +33,9 @@ class Asset(Base):
     prices: Mapped[list["DailyPrice"]] = relationship(
         back_populates="asset", cascade="all, delete-orphan"
     )
+    risk_metrics: Mapped[list["RiskMetric"]] = relationship(
+        back_populates="asset", cascade="all, delete-orphan"
+    )
 
 
 class DailyPrice(Base):
@@ -53,3 +57,38 @@ class DailyPrice(Base):
     volume: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
 
     asset: Mapped["Asset"] = relationship(back_populates="prices")
+
+
+class RiskMetric(Base):
+    __tablename__ = "risk_metrics"
+    __table_args__ = (
+        UniqueConstraint("ticker", "as_of_date", name="uq_risk_metrics_ticker_date"),
+        Index("ix_risk_metrics_ticker_date", "ticker", "as_of_date"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(
+        String(20), ForeignKey("assets.ticker", ondelete="CASCADE"), nullable=False
+    )
+    as_of_date: Mapped[date] = mapped_column(Date, nullable=False)
+    observations: Mapped[int] = mapped_column(Integer, nullable=False)
+    annual_return: Mapped[float] = mapped_column(Float, nullable=False)
+    annual_volatility: Mapped[float] = mapped_column(Float, nullable=False)
+    sharpe_ratio: Mapped[float] = mapped_column(Float, nullable=False)
+    sortino_ratio: Mapped[float] = mapped_column(Float, nullable=False)
+    hist_var_95: Mapped[float] = mapped_column(Float, nullable=False)
+    hist_var_99: Mapped[float] = mapped_column(Float, nullable=False)
+    param_var_95: Mapped[float] = mapped_column(Float, nullable=False)
+    param_var_99: Mapped[float] = mapped_column(Float, nullable=False)
+    cvar_95: Mapped[float] = mapped_column(Float, nullable=False)
+    cvar_99: Mapped[float] = mapped_column(Float, nullable=False)
+    max_drawdown: Mapped[float] = mapped_column(Float, nullable=False)
+    max_dd_duration_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    market_beta: Mapped[float | None] = mapped_column(Float, nullable=True)
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    asset: Mapped["Asset"] = relationship(back_populates="risk_metrics")
